@@ -17,6 +17,7 @@ from server.ics_sources import SourceError, normalize_ics, validate_url
 from server.login_bundle import local_login_bundle
 from server.settings import ROOT, Settings
 from server.store import Store, digest
+from server.telemetry import begin_request, end_request
 
 
 def validated_input(data):
@@ -96,6 +97,7 @@ def create_app(settings=None):
 
     @app.before_request
     def security():
+        begin_request()
         if request.path == "/api/local-capture":
             request.max_content_length = 524288
         elif request.path == "/api/sources":
@@ -118,6 +120,7 @@ def create_app(settings=None):
 
     @app.after_request
     def headers(response):
+        end_request(response)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"

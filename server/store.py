@@ -3,12 +3,12 @@ import hmac
 import json
 import os
 import secrets
-import sqlite3
 import time
 from contextlib import contextmanager
 
 from cryptography.fernet import Fernet
 
+from server.database import connect
 from server.ics_sources import MAX_SOURCES, SOURCE_ERRORS, merge_calendars
 from server.settings import Settings
 
@@ -21,9 +21,12 @@ class Store:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.cipher = Fernet(settings.encryption_key)
-        settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if settings.database_url is None:
+            settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = settings.data_dir / "subscriptions.sqlite3"
         with self.connection() as db:
+            if db.postgres:
+                db.begin_write("zjuical:schema:v1")
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -57,10 +60,13 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS calendar_sources_due ON calendar_sources(kind, due, lease_until);
             """)
+            if not db.postgres:
+                db.begin_write("zjuical:schema:v1")
             check = db.execute("SELECT value FROM metadata WHERE key='encryption-check'").fetchone()
             if check:
                 try:
-                    assert self.decrypt(check["value"]) == "zjuical-service-v1"
+                    if self.decrypt(check["value"]) != "zjuical-service-v1":
+                        raise ValueError
                 except Exception:
                     raise ValueError(
                         "加密密钥与现有数据库不匹配；请恢复原密钥，不要删除数据库"
@@ -70,18 +76,13 @@ class Store:
                     "INSERT INTO metadata VALUES ('encryption-check', ?)",
                     (self.encrypt("zjuical-service-v1"),),
                 )
-        os.chmod(self.path, 0o600)
+        if settings.database_url is None:
+            os.chmod(self.path, 0o600)
 
     @contextmanager
     def connection(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        with connect(self.settings, self.path) as db:
+            yield db
 
     def encrypt(self, value):
         return self.cipher.encrypt(json.dumps(value, ensure_ascii=False).encode())
@@ -109,6 +110,12 @@ class Store:
         with self.connection() as db:
             db.execute("DELETE FROM sessions WHERE hash=?", (digest(token),))
 
+    def prune_expired(self):
+        with self.connection() as db:
+            now = time.time()
+            db.execute("DELETE FROM sessions WHERE expires<?", (now,))
+            db.execute("DELETE FROM limits WHERE expires<?", (now,))
+
     def limit(self, category, value, maximum, seconds):
         # Hash IPs with the installation key; do not retain raw client addresses.
         key = hmac.new(
@@ -116,13 +123,13 @@ class Store:
         ).hexdigest()
         now = time.time()
         with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM limits WHERE expires<?", (now,))
+            db.begin_write("zjuical:limit:" + key)
+            db.execute("DELETE FROM limits WHERE key=? AND expires<?", (key, now))
             row = db.execute("SELECT count FROM limits WHERE key=?", (key,)).fetchone()
             if row and row["count"] >= maximum:
                 return False
             db.execute(
-                "INSERT INTO limits VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET count=count+1",
+                "INSERT INTO limits VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET count=limits.count+1",
                 (key, now + seconds),
             )
         return True
@@ -132,7 +139,7 @@ class Store:
         feed, manage = (secrets.token_urlsafe(32) for _ in range(2))
         now = time.time()
         with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.begin_write("zjuical:subscription-quota")
             count = db.execute("SELECT count(*) FROM subscriptions").fetchone()[0]
             if count >= self.settings.max_subscriptions:
                 raise ValueError("服务已达到订阅数量上限")
@@ -235,7 +242,7 @@ class Store:
         target = content if kind == "upload" else url
         fingerprint = hmac.new(self.settings.encryption_key, (kind + ":" + target).encode(), "sha256").hexdigest()
         with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.begin_write("zjuical:source-quota:" + owner)
             old = None
             if source_id:
                 old = db.execute("SELECT * FROM calendar_sources WHERE id=? AND owner=?", (source_id, owner)).fetchone()
@@ -283,7 +290,8 @@ class Store:
     def refresh_source(self, owner, source_id):
         now = time.time()
         with self.connection() as db:
-            row = db.execute("SELECT * FROM calendar_sources WHERE id=? AND owner=?", (source_id, owner)).fetchone()
+            db.begin_write("zjuical:source-refresh:" + source_id)
+            row = db.execute("SELECT * FROM calendar_sources WHERE id=? AND owner=?" + db.for_update, (source_id, owner)).fetchone()
             if row is None:
                 raise LookupError
             if row["kind"] != "url":
@@ -296,9 +304,10 @@ class Store:
     def claim_source(self):
         now, lease = time.time(), secrets.token_hex(16)
         with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+            if not db.postgres:
+                db.begin_write("zjuical:claim-source")
             row = db.execute(
-                "SELECT * FROM calendar_sources WHERE kind='url' AND due<=? AND lease_until<? ORDER BY due LIMIT 1",
+                "SELECT * FROM calendar_sources WHERE kind='url' AND due<=? AND lease_until<? ORDER BY due LIMIT 1" + db.claim_lock,
                 (now, now),
             ).fetchone()
             if row is None:
@@ -311,8 +320,9 @@ class Store:
             error = "source_unavailable"
         now = time.time()
         with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM calendar_sources WHERE id=? AND version=? AND lease=?",
+            if not db.postgres:
+                db.begin_write("zjuical:finish-source")
+            row = db.execute("SELECT * FROM calendar_sources WHERE id=? AND version=? AND lease=?" + db.for_update,
                              (job["id"], job["version"], job["lease"])).fetchone()
             if row:
                 changed = calendar is not None and (row["calendar"] is None or calendar != self.decrypt(row["calendar"]))
@@ -331,9 +341,10 @@ class Store:
     def claim(self):
         now, lease = time.time(), secrets.token_hex(16)
         with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+            if not db.postgres:
+                db.begin_write("zjuical:claim")
             row = db.execute(
-                "SELECT * FROM subscriptions WHERE due<=? AND lease_until<? ORDER BY due LIMIT 1",
+                "SELECT * FROM subscriptions WHERE due<=? AND lease_until<? ORDER BY due LIMIT 1" + db.claim_lock,
                 (now, now),
             ).fetchone()
             if row is None:

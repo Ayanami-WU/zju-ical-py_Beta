@@ -102,7 +102,7 @@ def merge_calendars(base, sources):
     for source in sources:
         parsed = parse_ics(source["calendar"])
         prefix = "zjuical-source-" + source["id"]
-        uid_for = lambda uid: prefix + "-" + hashlib.sha256(str(uid).encode()).hexdigest() + "@zjuical"
+        uid_for = lambda uid, prefix=prefix: prefix + "-" + hashlib.sha256(str(uid).encode()).hexdigest() + "@zjuical"
         zones = {str(item["TZID"]): prefix + "/" + str(item["TZID"])
                  for item in parsed.subcomponents if item.name == "VTIMEZONE"}
         modified = datetime.fromtimestamp(source["updated"], UTC)
@@ -157,7 +157,7 @@ def validate_url(value):
         except ValueError:
             if not all(label and len(label) <= 63 and all(c.isalnum() or c == "-" for c in label)
                        for label in host.split(".")):
-                raise ValueError
+                raise ValueError from None
         else:
             if not public_ip(str(ip)):
                 raise ValueError

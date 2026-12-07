@@ -24,7 +24,7 @@
 
 手机本科用户可通过学校页面的本机采集脚本获取课程与考试，再上传课表快照；不读取或上传登录 Cookie、密码，更新时需要重新采集上传，原订阅链接保持不变。iOS Safari 可配合 Userscripts，Android Firefox 可配合 Violentmonkey；手机实机兼容性需验证。当前 iOS Cookie-Editor 无法取得所需的 HttpOnly JSESSIONID，不能用于会话授权路径。
 
-koala3 预生产采用独立 Compose + Axiops external 端点，由现有 Traefik 提供 HTTPS，见 [external 部署文档](docs/external-deployment.md)。
+服务持久化使用 PostgreSQL，支持注入文件路径、数据库双向 TLS、原生 Web mTLS 与精确 Peer URI 校验，以及可选的标准 OTEL 追踪。平台部署声明与环境参数在独立部署仓库维护；本仓库只保留本机开发示例。旧 SQLite 安装使用保留订阅密钥的[迁移流程](docs/docker-service.md#sqlite--postgresql-迁移)。
 
 > [!WARNING]
 > 当前项目仍处于测试阶段，可能存在未知的问题，欢迎向[当前维护仓库提交 Pull Request](https://github.com/Ayanami-WU/zju-ical-py_Beta/pulls)。

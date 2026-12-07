@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from server.ics_sources import SOURCE_ERRORS, SourceError, normalize_ics
 from server.settings import ROOT, Settings
 from server.store import Store
+from server.telemetry import operation, tracer
 
 
 def run_once(store):
@@ -24,16 +25,17 @@ def run_once(store):
         "modified": now,
     }
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "server.fetch"],
-            input=json.dumps(payload),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=store.settings.job_timeout,
-            cwd=ROOT,
-            check=True,
-        )
+        with operation("school.sync"):
+            result = subprocess.run(
+                [sys.executable, "-m", "server.fetch"],
+                input=json.dumps(payload),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=store.settings.job_timeout,
+                cwd=ROOT,
+                check=True,
+            )
         response = json.loads(result.stdout)
         calendar = response.get("calendar")
         if not isinstance(calendar, str) or not calendar.startswith("BEGIN:VCALENDAR"):
@@ -53,8 +55,13 @@ def run_once(store):
 def main():
     os.umask(0o077)
     store = Store(Settings.from_env())
+    tracer("worker")
+    last_pruned = 0
     while True:
         try:
+            if time.monotonic() - last_pruned > 60:
+                store.prune_expired()
+                last_pruned = time.monotonic()
             source_work = run_source_once(store)
             school_work = run_once(store)
             if not source_work and not school_work:
@@ -69,11 +76,12 @@ def run_source_once(store):
     if job is None:
         return False
     try:
-        completed = subprocess.run(
-            [sys.executable, "-m", "server.ics_sources"],
-            input=json.dumps({"url": store.decrypt(job["url"])}), text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=40, check=True, cwd=ROOT,
-        )
+        with operation("ics.download"):
+            completed = subprocess.run(
+                [sys.executable, "-m", "server.ics_sources"],
+                input=json.dumps({"url": store.decrypt(job["url"])}), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=40, check=True, cwd=ROOT,
+            )
         result = json.loads(completed.stdout)
         if isinstance(result.get("calendar"), str):
             store.finish_source(job, calendar=normalize_ics(result["calendar"]))
@@ -90,4 +98,7 @@ def run_source_once(store):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        raise SystemExit(f"Worker startup failed: {type(error).__name__}") from None

@@ -15,8 +15,16 @@ from cryptography.fernet import Fernet
 from icalendar import Calendar
 
 from server.app import create_app
-from server.ics_sources import (MAX_ICS_BYTES, PinnedHTTPSConnection, SourceError, download_ics,
-                                merge_calendars, normalize_ics, public_ip, validate_url)
+from server.ics_sources import (
+    MAX_ICS_BYTES,
+    PinnedHTTPSConnection,
+    SourceError,
+    download_ics,
+    merge_calendars,
+    normalize_ics,
+    public_ip,
+    validate_url,
+)
 from server.settings import Settings
 from server.worker import run_source_once
 from tests.test_capture import snapshot

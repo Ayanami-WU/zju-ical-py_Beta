@@ -49,7 +49,7 @@ python3 -m venv .venv
 
 采集内容只含学号、学期、课程与考试所需字段，拒绝 Cookie、密码、全局身份或其他未知字段。服务器在有时限的离线子进程中复用校历、调休和 UID 规则生成日历；只加密保存生成的日历和订阅设置，不保存原始采集 JSON。上传失败或学期不完整时保留旧缓存；更新采用版本检查防止旧任务覆盖新快照。转换已有教务会话订阅为快照时保留原订阅链接并使在途旧采集结果失效。
 
-快照 API 请求体最多 512 KiB，其他 API 仍为 16 KiB；转换最多 30 秒，失败响应不包含学校原始内容。此功能使用现有 SQLite 表，无需数据库迁移；手动快照不会被后台 worker 排队。脚本和管理器的真实手机兼容性、当前学校接口仍需用户实机联调；离线模拟测试不能替代这项验证。
+快照 API 请求体最多 512 KiB，其他 API 仍为 16 KiB；转换最多 30 秒，失败响应不包含学校原始内容。此功能使用 PostgreSQL 持久化；手动快照不会被后台 worker 排队。脚本和管理器的真实手机兼容性、当前学校接口仍需用户实机联调；离线模拟测试不能替代这项验证。
 
 ### 整包 Cookie JSON 导入（电脑 / Android Firefox）
 
@@ -69,117 +69,84 @@ python3 -m venv .venv
 
 目前支持课程和本科生考试；研究生考试接口仍未适配。学在浙大待办需要独立会话，服务版暂不提供，原 CLI 的 `--include-todos` 保留。
 
-## 启动
+## 运行与配置契约
 
-需要 Docker Compose v2。仓库目录内执行：
+正常服务启动使用 PostgreSQL。未配置数据库时直接失败，不自动创建 SQLite 数据库。SQLite 仅保留给旧数据读取与离线回归测试。Web 与 worker 使用相同数据库及同一份原加密主密钥；应用容器不需要持久文件卷。ICS、课程缓存、凭据、订阅读取密钥、管理会话和频率限制都在 PostgreSQL 中。
 
-```sh
-python3 tools/init_service.py
-```
+环境相关的域名、数据库地址、证书、参数及部署清单由独立部署仓库和 Axiops 配置资源管理，不放进服务镜像。服务只理解以下环境变量和文件，不需要理解 Axiops 资源模型。
 
-该命令创建 `.secrets/zjuical.key` 和 `.env`，已有文件不覆盖，不显示密钥内容。密钥所在目录权限为 `0700`；为供容器内 UID 10001 读取，单个密钥文件为 `0644`，通过 Compose secret 只读挂载。不要将密钥放进镜像、公开目录或提交到 Git。生产环境也可由部署系统提供 secret 文件。
+| 输入 | 作用 |
+|---|---|
+| `PUBLIC_URL` | 无路径的 HTTPS 公共入口；迁移时保留原值 |
+| `ZJUICAL_KEY_FILE` | 原 Fernet 主密钥文件路径，必须与旧数据对应 |
+| `DATABASE_URL_FILE` | PostgreSQL libpq 连接串文件路径；也可用 `DATABASE_URL`，两者互斥 |
+| `PGHOST` / `PGPORT` / `PGDATABASE` / `PGUSER` / `PGPASSFILE` | 不提供连接串时可用标准 libpq 参数；至少提供 PGHOST 和 PGDATABASE |
+| `PGSSLMODE` | 默认并要求 `verify-full`，同时校验 CA 和主机名 |
+| `PGSSLROOTCERT` | 数据库服务端 CA 文件路径 |
+| `PGSSLCERT` / `PGSSLKEY` | 数据库客户端证书及私钥文件路径，必须成对提供 |
+| `ZJUICAL_MTLS_ENABLED` | 原生 mTLS 开关，启用时必须完整提供下列四项 |
+| `ZJUICAL_TLS_CERT_FILE` / `ZJUICAL_TLS_KEY_FILE` | Web 服务端 PEM 证书链与私钥文件路径 |
+| `ZJUICAL_TLS_CA_FILE` | 用于验证 Peer 客户端证书的 CA 文件路径 |
+| `ZJUICAL_PEER_URI` | 唯一允许访问的 Peer URI SAN，与平台注入值完全匹配 |
+| `ZJUICAL_BIND_HOST` / `PORT` | 默认监听 0.0.0.0:5273 |
+| `SYNC_INTERVAL` / `SYNC_TIMEOUT` | 同步间隔默认 3600 秒、子任务超时默认 180 秒 |
+| `TRUSTED_PROXY_HOPS` | 默认为 0，只有明确核实代理处理约定后才增加 |
 
-编辑 `.env`，填写自己的域名：
+证书、私钥及连接串采用环境变量所指的文件路径，不将其内容复制进环境变量或镜像。PostgreSQL 的客户端私钥需满足 libpq 权限要求：进程所有的 0600 文件，或 root 所有且进程组可读的 0640 文件。部署平台应为注入文件配置正确权限；程序不修改平台注入文件。无密码的证书身份连接也支持。
 
-```dotenv
-PUBLIC_URL=https://calendar.example.com
-SITE_ADDRESS=calendar.example.com
-COOKIE_SECURE=true
-SYNC_INTERVAL=3600
-```
+Web 使用 Gunicorn gthread，TLS 最低 1.2，要求客户端证书链有效且 URI SAN 与注入的 Peer URI 精确相同。同一 CA 下其他工作负载的证书仍被拒绝。Peer 身份从真实 TLS socket 获取，不接受 HTTP 头伪造；缺少文件或配置不完整时不降级为 HTTP。健康检查也经 Peer 的 mTLS 路径访问，不额外暴露明文探针端口。证书轮换与配置变化通过平台的 reconcile/restart 管理。
 
-域名解析到部署服务器后，启动内置 Caddy HTTPS 入口：
+读取链接只能访问日历，管理接口仍要求管理会话、Origin 与 CSRF。mTLS 不替代用户管理授权。默认关闭 URI 访问日志，解析器/TLS 错误日志也不输出完整请求或异常正文。
 
-```sh
-docker compose --profile https up -d --build
-docker compose ps
-```
+## 本机开发
 
-打开 `PUBLIC_URL`。Caddy 使用 80/443 端口自动申请证书；这些端口需可访问。Web 端口只映射到宿主机 `127.0.0.1:5273`。如果已有 HTTPS 反向代理，使用 `docker compose up -d --build web worker`，将代理指向该端口。反向代理应保留正确的 Host，并关闭含完整请求 URI 的访问日志，或对 `/calendar/` 后面的密钥脱敏。
-
-默认不信任 `X-Forwarded-For`。仅当 Web 入口完全位于一个受信反向代理之后，且代理覆写客户端 IP 头时，可设置 `TRUSTED_PROXY_HOPS=1`；否则保持 `0`。默认下代理后的用户共享 IP 频率限制。
-
-只在本机试运行时，可以设置：
-
-```dotenv
-PUBLIC_URL=http://127.0.0.1:5273
-COOKIE_SECURE=false
-```
-
-此时启动 `web worker`，不要启用 HTTPS profile。程序拒绝在公网 HTTP 地址上关闭 Secure Cookie。
-
-本次本机验证使用独立的 `.env.local` 和 Compose 项目名，已在 OrbStack 中运行：
+`compose.yaml` 和 `.env.example` 仅用于本机开发，不打入运行镜像。首次安装：
 
 ```sh
-docker compose --env-file .env.local -p zjuical-local up -d --build web worker
+python3 tools/init_service.py --new-install
+docker compose up -d --build
 ```
 
-本机入口为 `http://127.0.0.1:5273`；该地址只适合在这台电脑测试，手机订阅或公网托管需配置上面的 HTTPS 域名。
+本机示例采用独立 PostgreSQL 容器及数据卷，Web 仅发布到回环地址。开发配置显式设置 `PGSSLMODE=disable` 和 `ZJUICAL_ALLOW_INSECURE_DATABASE=true`；这个例外不用于平台部署。已有安装不得通过重新生成主密钥来迁移数据。
 
-## 用户使用流程
+## SQLite → PostgreSQL 迁移
 
-1. 选择学生类型，在学校官方页面登录。
-2. 填入学号与教务系统专用会话，选择学期和导出范围，同意加密保存会话。
-3. 创建后立即保存**管理密钥**。此密钥仅显示一次，用于换设备找回订阅；页面的管理会话使用 HttpOnly Cookie，不把密钥写入 localStorage。
-4. 等待首次同步成功，复制私人订阅 URL，在 Apple 日历中选择“添加订阅日历”。Mac 可选“文件 → 新建日历订阅”。
-5. 云端每小时尝试刷新。客户端按自身订阅刷新周期获取最新快照，不承诺即时推送。
+先在隔离环境用数据副本和原主密钥演练。迁移程序读取 SQLite 快照，不修改源文件，不根据学号重新创建订阅或密钥。所有业务表、加密密文、会话及频率限制保留；仅清除过期执行租约，防止已停止的旧进程锁住新队列。
 
-订阅链接示例：`https://calendar.example.com/calendar/<43字符随机密钥>.ics`。订阅密钥、管理密钥与浏览器会话均来自独立的 32 字节随机数。订阅链接只可读取该份课表，不能管理订阅或读取学校会话。管理页可撤销旧链接、生成新链接、更新会话、重置管理密钥或删除订阅。重置管理密钥同时注销其他设备的管理会话。
-
-**修改 URL 中的随机密钥不是给同一个订阅“更新凭据”**：请用管理页更新学校会话，订阅 URL 会保持不变。只有主动重置订阅链接时，才需要在日历 App 中重新订阅。
-
-## 更新与故障处理
-
-- Web 只读加密缓存，不在日历客户端下载时触发学校登录/采集。首次采集未成功时返回 503 和 Retry-After，避免把空日历作为成功结果交给客户端。
-- 有缓存时刷新失败继续提供最近成功的数据。重试间隔为 15、30 分钟；连续三次失败后暂停，用户可更新凭据或手动重试。
-- 每个采集子进程默认最多 180 秒，单个学校 HTTP 请求有连接/读取超时；worker 之间通过数据库租约互斥。进程崩溃后租约到期可恢复。
-- 本科会话首次没有 `route` 时，学校负载均衡可能把请求送到不匹配的节点并返回 901，同时下发匿名 `JSESSIONID`。首次连接最多尝试三个独立会话，每次从用户提供的 Cookie 重新开始；成功完成全部查询后，只把学校下发的 `route` 加密写回凭据，后续刷新固定复用该节点。已知节点上的认证失败不做这类重连。考试与课程接口分别使用对应页面的 Referer。
-- 用户更新凭据或删除订阅后，正在运行的旧任务不能覆盖新设置或恢复被删除的数据。
-- 不同用户通过独立随机管理密钥与服务端会话隔离，学号不是管理权限凭证。研究生接口尚未提取到可校验身份的学号，所填学号只用作显示，不用于接管或合并其他用户订阅。
-- 课程 UID 使用选课课号、原教学日期及节次，考试使用选课课号及考试类型，作业优先使用来源 ID；不随教师、教室、学分或考试时间的修改而改变。服务再加入订阅自身的命名空间。首次从旧 UID 迁移时，应使用专门的订阅日历，避免将新版文件反复导入已有个人日历。
-
-更新部署：
+1. 由部署方准备目标数据库、应用身份、CA 和客户端证书，注入上述配置。目标库必须无业务数据，目标服务暂不接受流量。
+2. 使用完整备份和原主密钥验证预检查：
 
 ```sh
-git pull
-docker compose --profile https up -d --build
+python -m server.migrate --sqlite /input/subscriptions.sqlite3
 ```
 
-如使用自己的反向代理，省略 `--profile https`。学期配置随镜像发布，管理员也可构建前更新 `configs/`，不接受用户提交任意服务器文件路径或远程接口 URL。
+3. 在约定维护窗口停止旧 Web/worker 及目标工作负载的写入，取得最终一致快照，再执行：
 
-## 数据、备份与运维边界
+```sh
+python -m server.migrate --sqlite /input/subscriptions.sqlite3 --apply --writers-stopped
+```
 
-SQLite WAL 数据在 `calendar-data` 卷；学校会话、完整日历缓存和可恢复的订阅密钥使用 Fernet 认证加密，管理密钥及浏览器会话令牌只保存 SHA-256 摘要。IP 频率限制键使用安装密钥 HMAC，数据库不保存原始 IP。服务在启动时校验密钥与数据库是否匹配。
+`--writers-stopped` 是操作者对单写者条件的确认，不会自动停止任何服务。工具校验源库完整性与主密钥，拒绝覆盖非空目标库，以一个 PostgreSQL 事务导入，逐表比较条数与内容摘要；不一致则回滚。数据库连接详情和私密数据不会写入迁移结果。
 
-单独备份 `.secrets/zjuical.key`，并使用 SQLite 在线备份或暂停 web/worker 后备份整个数据卷（含可能存在的 WAL 文件）。不要只在运行时复制主数据库文件。恢复时必须使用匹配的原密钥；丢失密钥无法恢复凭据和课表。本版本不提供自动主密钥轮换，勿直接替换密钥。删除订阅是逻辑删除，也需要依照自己的备份保留政策处理历史备份。
+4. 保持原 PUBLIC_URL、主密钥及入口，启动新 Web/worker，经 Peer 检查健康、原链接、管理密钥、原课程与附加 ICS，再切换入口。保留旧数据库和备份至验收完成。
 
-加密保护静态数据，无法防止已控制运行中服务器的管理员读取应用解密后的会话。若不信任托管者，后续应采用浏览器本地采集、只上传生成日历的方案。
+新 PostgreSQL 服务开始写入后，不能把旧 SQLite 当作最新数据直接恢复。回退需停止新写入，按部署仓库中经过演练的备份/恢复方案处理。源库、主密钥和数据库备份分别保管，不在聊天或流水线日志中打印。
 
-服务有持久化创建/登录频率限制、CSRF 与 Origin 校验、安全 Cookie、CSP、固定公共 URL 和请求体大小限制。容器使用普通用户、只读根文件系统、独立数据卷和 secret，无需挂载 Docker socket。worker 关闭原采集器日志，不输出学校响应、个人信息或凭据；Web 不启用 URL 访问日志。
+## 可观测性
 
-本地检查可使用：
+默认不启动遥测。配置 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 后启用可选追踪。支持标准 `OTEL_SERVICE_NAME`、`OTEL_RESOURCE_ATTRIBUTES`、`OTEL_EXPORTER_OTLP_PROTOCOL`（`grpc` 或 `http/protobuf`）、对应的 TRACES 覆盖项及 OTLP 的 CA/客户端证书/私钥/headers 环境变量。`OTEL_SDK_DISABLED=true` 可禁用。
+
+只输出 HTTP 方法、路由模板、状态码和固定的后台任务名，不启用自动 HTTP/SQL 插桩，不发送完整 URL、查询串、Cookie、密码、学号、学校响应或异常正文。Exporter 在 worker 进程中初始化，避免 Gunicorn fork 继承网络线程。当前实现是追踪，不主动导出 metrics 或业务日志。
+
+## 验证
 
 ```sh
 python -m pip install -r requirements-dev.txt
-python -m unittest discover -s tests -v
-ruff check .
-docker compose config --quiet
+python -m unittest discover -s tests -q
+node --test tests/session-import.test.mjs tests/capture.test.mjs
 ```
 
-本次已在 OrbStack 实际构建并启动 Web/worker，Web 健康检查通过。64 项测试分别在本机 Python 3.14 和镜像内 Python 3.13 断网环境通过；容器 HTTP 测试验证了创建、加密缓存读取、条件 GET/HEAD、旧链接撤销和重启后的数据/管理会话持久化，虚拟测试记录已清除。网页验证了表单加载与创建后的订阅/管理密钥界面。
-
-2026-11-17 使用用户自愿提供的教务域专用会话完成真实联调，验证了两条不同路径的 `JSESSIONID`、`JSESSIONTOKEN`、AJAX 请求头、考试页面上下文与节点 Cookie 的保持。该账号生成 184 条事件（其中 9 条考试），UID 全部唯一；再次真实刷新仍为 184 条，UID 集合不变，且复用了已加密保存的节点。未读取统一认证密码或全局 SSO Cookie。这只验证本次本机 Docker 环境，不保证其他会话、网络和未来学校接口机制相同。
-
-Mac 日历已添加独立的“ZJU 课程与考试（本机订阅）”，位置确认为“我的 Mac”，自动刷新为每 5 分钟。本机 HTTP 的“不安全连接”提示由用户手动确认。客户端更新测试结果：
-
-| 操作 | 实测结果 |
-| --- | --- |
-| 加入临时测试事件 A 后刷新 | 显示 1 条 A，真实课程仍在 |
-| 保持 UID，将标题及地点改为 B 后刷新 | 只显示 1 条 B，旧 A 消失 |
-| 内容不变再次刷新 | 仍只有 1 条 B，无副本 |
-| 服务端移除临时事件后刷新 | Mac 上临时事件为 0，真实课程仍可见 |
-
-测试后服务端恢复为 184 条真实事件，临时加密备份已清除。验证了手动刷新触发的客户端同步；未等待完整 5 分钟自动刷新周期，生产 HTTPS 和手机等跨设备订阅仍未验证。回环地址仅适用于运行本服务的这台 Mac。
+默认离线回归使用明确传入 Settings 的临时 SQLite 夹具，不能替代 PostgreSQL 集成验证。真实数据库测试要求专用、可重置的 `zjuical_qa` 数据库以及 `ZJUICAL_TEST_DATABASE_URL`、`ZJUICAL_TEST_ALLOW_RESET=yes`；TLS 数据库测试还需 `ZJUICAL_TEST_DATABASE_TLS_DIR` 指向一次性证书夹具。mTLS 测试会监听临时回环端口。不得指向真实业务数据库或使用生产证书。
 
 ## 自定义 ICS 来源
 
@@ -192,7 +159,7 @@ Mac 日历已添加独立的“ZJU 课程与考试（本机订阅）”，位置
 - 名称、链接和 ICS 缓存使用现有主密钥加密存储。管理状态仅显示链接域名，不返回可能包含读取密钥的完整链接。修改接口沿用管理会话、Origin、CSRF 和频率限制。
 - 拉取仅允许公网 HTTPS 443，检查每次 DNS 解析的全部地址，并固定连接到已校验地址，同时保持原域名的 TLS/SNI 验证。禁止内网、回环、链路本地、共享地址及 IPv6 过渡地址，不使用环境代理或学校会话。最多跟随 3 次跳转，限制下载与 gzip 解压大小，单次隔离任务最多 40 秒。
 
-新增 `calendar_sources` 表会在启动时自动创建，不修改旧订阅的字段、读取密钥或管理密钥。Web 和 worker 都需要升级到同一版本，继续使用原数据卷与主密钥。升级前按原流程在线备份数据库；回滚旧程序后仍可使用原课表订阅，但旧程序不会合并附加来源，新表应保留，以便再次升级恢复。
+`calendar_sources` 与其他业务表存于 PostgreSQL，Web 和 worker 均须使用同一数据库与原主密钥。数据迁移按上方流程保留原订阅链接；既有来源替换也不改变链接。
 
 接口均要求已有订阅的管理会话：
 
@@ -200,12 +167,3 @@ Mac 日历已添加独立的“ZJU 课程与考试（本机订阅）”，位置
 - `POST /api/sources/<id>/refresh`：排队刷新链接来源，每个来源每分钟最多一次。
 - `POST /api/sources/<id>/delete`：移除来源。
 - `GET /api/session`：返回来源状态；原订阅 GET/HEAD 仍只读取缓存，不触发外部请求，继续支持 ETag/304。
-
-### 本次验证（2026-11-23）
-
-- 本机 Python：全部 95 项测试通过，包含新增 13 项 ICS 来源集成、合并与下载边界测试；另有 7 项 JavaScript 测试通过。
-- Docker：Linux amd64 镜像构建成功，无网络、只读文件系统中全部 95 项测试通过；功能镜像已发布并部署到预生产。
-- 独立 HTTP 客户端：上传、替换、原订阅 URL 与 UID 保持、ETag 变化及远程链接入队通过。
-- 真实 HTTPS：临时 amd64 容器使用公共 DNS 成功拉取并解析 iCalendar 项目的公开 `single_event.ics` 样本，未修改宿主 DNS 或代理。
-- 预生产：部署声明校验与投递 CI 通过，Web/worker 已同步升级；独立虚拟订阅通过上传、替换、删除、URL/UID 保持、ETag/HEAD 及后台真实 HTTPS 拉取验证，虚拟记录清理后原测试链接返回 404。数据库完整性检查通过，既有订阅读取链接保留。
-- 未完成：浏览器交互测试因工具超时中断；手机实机和真实 Apple 日历客户端的此次功能刷新仍未验证。临时网页预览已停止；源仓库 CI 未执行，部署仓库 CI 已通过。
