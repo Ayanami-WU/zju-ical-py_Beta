@@ -172,3 +172,16 @@ class PostgreSQLTests(unittest.TestCase):
             db.execute("ALTER TABLE subscriptions ADD COLUMN unexpected TEXT")
         with self.assertRaisesRegex(ValueError, "结构"):
             transfer(self.settings, source.path)
+
+    def test_migration_verification_uses_binary_order_independent_of_database_locale(self):
+        settings = replace(self.settings, database_url=None, data_dir=Path(self.temp.name) / "mixed-identities")
+        source = Store(settings)
+        for owner in ["a", "A", "z", "Z", "_", "0"]:
+            source.create(FORM, {"config": "config.json", "export": "courses"}, owner=owner)
+        with source.connection() as db:
+            original = [row[0] for row in db.execute("SELECT id FROM subscriptions ORDER BY id")]
+        result = transfer(self.settings, source.path, apply=True, writers_stopped=True)
+        self.assertTrue(result["verified"])
+        with self.store.connection() as db:
+            migrated = [row[0] for row in db.execute('SELECT id FROM subscriptions ORDER BY id COLLATE "C"')]
+        self.assertEqual(original, migrated)

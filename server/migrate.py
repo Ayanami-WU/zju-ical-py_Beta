@@ -57,7 +57,7 @@ def transfer(settings, path, *, apply=False, writers_stopped=False):
         if not all(descriptions.values()):
             raise ValueError("源数据库缺少必需表")
         source_signatures = {
-            table: signature(normalized(table, row) for row in source.execute(f'SELECT * FROM "{table}" ORDER BY "{ORDER[table]}"'))
+            table: signature(normalized(table, row) for row in source.execute(f'SELECT * FROM "{table}" ORDER BY "{ORDER[table]}" COLLATE BINARY'))
             for table in TABLES
         }
         if apply:
@@ -96,11 +96,13 @@ def transfer(settings, path, *, apply=False, writers_stopped=False):
                     sql.Identifier(table), sql.SQL(",").join(map(sql.Identifier, columns)),
                     sql.SQL(",").join(sql.Placeholder() for _ in columns))
                 cursor = db.raw.cursor()
-                rows = source.execute(f'SELECT * FROM "{table}" ORDER BY "{ORDER[table]}"')
+                rows = source.execute(f'SELECT * FROM "{table}" ORDER BY "{ORDER[table]}" COLLATE BINARY')
                 while batch := rows.fetchmany(100):
                     cursor.executemany(statement, [tuple(normalized(table, row)[column] for column in columns) for row in batch])
             for table in TABLES:
-                rows = db.raw.execute(sql.SQL("SELECT * FROM {} ORDER BY {}").format(sql.Identifier(table), sql.Identifier(ORDER[table])))
+                # PostgreSQL's locale can reorder URL-safe IDs differently from
+                # SQLite. Hash identical rows in the same byte order on both ends.
+                rows = db.raw.execute(sql.SQL('SELECT * FROM {} ORDER BY {} COLLATE "C"').format(sql.Identifier(table), sql.Identifier(ORDER[table])))
                 if signature(rows) != source_signatures[table]:
                     raise ValueError("迁移校验失败，事务已回滚")
         return {"migrated": True, "verified": True, "feed_and_management_keys_preserved": True,
