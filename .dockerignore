@@ -13,4 +13,6 @@ __pycache__
 *.local*
 tests
 tools
+ci
+.github
 .DS_Store

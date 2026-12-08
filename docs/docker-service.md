@@ -144,6 +144,8 @@ python -m server.migrate --sqlite /input/subscriptions.sqlite3 --apply --writers
 
 ## 验证
 
+`.github/workflows/publish-container.yml` 使用 GitHub Actions 构建并测试镜像，再通过短期 `GITHUB_TOKEN` 发布到 `ghcr.io/<owner>/zjuical`。只发布提交标签，部署使用真实 `@sha256:` digest；同时生成 GitHub 来源证明与 `published-image.json`/`.env` 作业制品。部署配置、Axiops 管理凭据、学校会话和真实课表不进入该流水线。首次发布的 GHCR 包默认私有；若采用匿名拉取，包所有者需在包设置中公开已审阅的纯源码镜像。部署侧验证来源与证明后再采用 digest，不把 GitHub 作业冒充为 GitLab 制品。
+
 ```sh
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -q

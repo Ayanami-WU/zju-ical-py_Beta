@@ -23,5 +23,6 @@
 - `python -m unittest discover -s tests -q` 和 `node --test tests/*.test.mjs` 为基础回归。真实 PostgreSQL 集成测试需要一次性的 `zjuical_qa` 数据库及显式重置开关；不得指向用户数据。mTLS 测试需要回环监听权限。
 - 数据库、并发和证书相关改动应运行真实 PostgreSQL 与原生 TLS 测试。区分离线通过、真实数据库通过、镜像构建通过和平台部署验收；跳过的测试不算通过。
 - 服务 CI 只验证和发布不可变镜像制品；部署仓库负责参数、资源声明与平台投递。不把手工构建标成 CI 制品，不凭空填写流水线或 digest。
+- 本服务选择 GitHub Actions 发布到 GHCR。部署侧校验真实 GitHub 工作流、提交、运行记录和签名证明；不得将 GitHub 制品伪装成 GitLab 流水线制品。
 - 修改前检查当前分支、远端和工作区；保留用户未提交内容。新分支默认 `feat/`，PR 默认 draft；不擅自 force push、amend 已推送提交或合并。
 - 提交使用 Conventional Commits 中文标题，正文说明原因、修改和实际验证。提交后检查 `git log -1 --format=fuller` 和 `git cat-file -p HEAD`，确保实际换行和正确代码树。

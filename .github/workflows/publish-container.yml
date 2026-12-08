@@ -1,0 +1,121 @@
+name: Publish container
+
+on:
+  push:
+    branches: [main, feat/external-subscription-preproduction]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      artifact-metadata: write
+      id-token: write
+    services:
+      postgres:
+        image: postgres:18.4-trixie@sha256:4cc13dede823cab4e05290c7fb3350fb4e599ecabd9b07e6706b5d5e8f5bc929
+        env:
+          POSTGRES_DB: zjuical_qa
+          POSTGRES_PASSWORD: disposable-ci-only
+        options: >-
+          --health-cmd "pg_isready -U postgres -d zjuical_qa"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Validate source
+        run: |
+          python -m pip install -r requirements-dev.txt
+          ruff check server tools tests ci
+          node --test tests/*.test.mjs
+      - name: Configure disposable database TLS
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker rename "$POSTGRES_CONTAINER" zjuical-pg-qa-ci
+          python -m tests.postgres_tls_fixture --container zjuical-pg-qa-ci --output "$RUNNER_TEMP/qa-tls"
+      - name: Build test image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          platforms: linux/amd64
+          tags: zjuical-service:ci
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Test image, PostgreSQL TLS and privilege handoff
+        env:
+          QA_TLS_FIXTURE: ${{ runner.temp }}/qa-tls
+        run: python ci/test_image.py --image zjuical-service:ci --postgres-container zjuical-pg-qa-ci --tls-fixture "$QA_TLS_FIXTURE"
+      - name: Resolve image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/zjuical" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image
+        if: github.event_name != 'pull_request'
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Verify pushed filesystem and runtime
+        if: github.event_name != 'pull_request'
+        env:
+          PUBLISHED_IMAGE: ${{ steps.image.outputs.name }}@${{ steps.publish.outputs.digest }}
+        run: python ci/check_published_image.py
+      - name: Attest image provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+      - name: Record immutable release
+        if: github.event_name != 'pull_request'
+        env:
+          PUBLISHED_IMAGE: ${{ steps.image.outputs.name }}@${{ steps.publish.outputs.digest }}
+        run: python ci/release_metadata.py
+      - name: Upload release metadata
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-image
+          path: |
+            published-image.json
+            published-image.env
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
