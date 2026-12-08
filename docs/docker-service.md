@@ -98,6 +98,10 @@ Web 使用 Gunicorn gthread，TLS 最低 1.2，要求客户端证书链有效且
 
 读取链接只能访问日历，管理接口仍要求管理会话、Origin 与 CSRF。mTLS 不替代用户管理授权。默认关闭 URI 访问日志，解析器/TLS 错误日志也不输出完整请求或异常正文。
 
+平台若只能以 root:root / 0400 注入私钥，可显式使用 `python -m server.bootstrap web`（worker 对应 `worker`）及 `ZJUICAL_BOOTSTRAP_SECRETS=true`。仅启动交接阶段使用 root，读取白名单内的私密文件后，在 `/dev/shm` 的独立内存目录保存 UID 10001 / 0600 副本，清空附加组、降权到 10001:10001、设置 no_new_privs，然后 exec 服务。原注入文件不变；不把副本写入持久卷。该路径只支持 Linux，拒绝符号链接、非常规或过大文件以及非 tmpfs 运行目录；需 CHOWN、SETUID、SETGID 启动能力。默认镜像仍直接以非 root 用户启动，不隐式启用交接。
+
+全新安装须使用独立空库及新主密钥，不执行迁移工具；重新创建订阅，旧链接与管理密钥不继承。旧实例与数据保留至新实例验收完成。
+
 ## 本机开发
 
 `compose.yaml` 和 `.env.example` 仅用于本机开发，不打入运行镜像。首次安装：
